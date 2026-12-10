@@ -1,4 +1,4 @@
-// Token Radar, model radar-2.
+// Token Radar, model radar-3.
 //
 // One sealed snapshot of the protocol universe goes in; one ranked board comes out. The board
 // covers every slug on the snapshot's watchlist — the floor, never the ceiling — and adds the
@@ -16,11 +16,14 @@
 //   growth     the seven-day TVL change, clamped to [-60, 120] per cent, weighted one half
 //   maturity   0.6 + min(age_days, 1095) / 1095 x 0.4; a protocol with no listing date counts 365 days
 //   breadth    1 + 0.02 for each chain past the first, up to five extra chains
-//   implied    max(1, round(base x growth x maturity x breadth))
+//   dominance  1 + 0.5 x (the protocol's share of its category's total TVL), when the category
+//              holds at least three protocols; otherwise 1.0 — a category leader is worth more
+//              than a small player with the same TVL, because the share is read off the snapshot
+//   implied    max(1, round(base x growth x maturity x breadth x dominance))
 //
 // Nothing here names a protocol. The same arithmetic scores every row, and the comparable multiple
 // is read off the market the snapshot records, never a hand-written table. The dashboard states
-// the constants and lets a reader move two of them in a sandbox; the board itself never moves.
+// the constants and lets a reader move three of them in a sandbox; the board itself never moves.
 
 /** One protocol entry of the sealed snapshot: exactly its ten fields. */
 export interface SnapshotProtocol {
@@ -59,6 +62,8 @@ export interface ModelConstants {
   min_peers: number;
   breadth_step: number;
   breadth_max: number;
+  dominance_weight: number;
+  dominance_min_peers: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -74,10 +79,12 @@ export const MODEL: ModelConstants = {
   min_peers: 3,
   breadth_step: 0.02,
   breadth_max: 5,
+  dominance_weight: 0.5,
+  dominance_min_peers: 3,
 };
 
 /** The model's version label, named by the dashboard and the rules. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** The cap on early rows below the watchlist floor, taken by TVL. */
 export const EARLY_CAP = 260;
@@ -116,6 +123,9 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     breadth_multiplier: number;
+    dominance_multiplier: number;
+    category_share: number;
+    category_protocols: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -140,6 +150,9 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
+  dominance_multiplier: number;
+  category_share: number;
+  category_protocols: number;
 }
 
 /** A protocol whose token already trades: the market's own value, not a model's. */
@@ -234,12 +247,36 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((end - start) / DAY_MS));
 }
 
+/** One category's standing in the snapshot: its total TVL and how many protocols it holds. */
+export interface CategoryStats {
+  total_tvl: number;
+  protocols: number;
+}
+
+/**
+ * Every category's standing, from ALL of the snapshot's protocols — live-token and pre-token
+ * alike, a missing category counted as 'Other'. The dominance signal reads these totals, so a
+ * protocol's share is its standing in its own market, not a hand-picked rank.
+ */
+export function categoryStats(snapshot: Snapshot): Map<string, CategoryStats> {
+  const stats = new Map<string, CategoryStats>();
+  for (const p of snapshot.protocols) {
+    const key = p.category ?? 'Other';
+    const entry = stats.get(key) ?? { total_tvl: 0, protocols: 0 };
+    entry.total_tvl += p.tvl_usd;
+    entry.protocols += 1;
+    stats.set(key, entry);
+  }
+  return stats;
+}
+
 /** Every multiplier and the implied value one protocol earns under `model`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
   multiples: { byCategory: Map<string, number>; market: number },
+  stats: Map<string, CategoryStats> = new Map(),
 ): {
   implied: number;
   multiple: number;
@@ -248,6 +285,9 @@ export function impliedValue(
   growthMult: number;
   maturityMult: number;
   breadthMult: number;
+  dominanceMult: number;
+  categoryShare: number;
+  categoryProtocols: number;
   age: number | null;
 } {
   const age = ageDays(asOf, protocol.listed_at);
@@ -262,8 +302,16 @@ export function impliedValue(
     (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const extraChains = Math.min(Math.max(protocol.chains.length - 1, 0), model.breadth_max);
   const breadthMult = 1 + model.breadth_step * extraChains;
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult * breadthMult));
-  return { implied, multiple, source, growthPct, growthMult, maturityMult, breadthMult, age };
+  const stat = stats.get(protocol.category ?? 'Other');
+  const categoryProtocols = stat?.protocols ?? 0;
+  const categoryShare = stat !== undefined && stat.total_tvl > 0 ? protocol.tvl_usd / stat.total_tvl : 0;
+  const dominanceMult =
+    categoryProtocols >= model.dominance_min_peers ? 1 + model.dominance_weight * categoryShare : 1.0;
+  const implied = Math.max(
+    1,
+    Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult * breadthMult * dominanceMult),
+  );
+  return { implied, multiple, source, growthPct, growthMult, maturityMult, breadthMult, dominanceMult, categoryShare, categoryProtocols, age };
 }
 
 /** A name that ends in a release marker is a pool of another protocol, not a protocol of its own. */
@@ -314,6 +362,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 /** The board: every watchlist slug plus the early rows, scored and ranked 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const multiples = comparableMultiples(snapshot, model);
+  const stats = categoryStats(snapshot);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor. Every slug goes in, even one the snapshot no longer carries (it
@@ -339,7 +388,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model, multiples);
+    const v = impliedValue(p, snapshot.as_of, model, multiples, stats);
     const peers = v.source === 'category' ? (peerCounts.get(p.category ?? 'Other') ?? 0) : 0;
     return { protocol: p, value: v, peers };
   });
@@ -367,6 +416,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_multiplier: s.value.growthMult,
       maturity_multiplier: s.value.maturityMult,
       breadth_multiplier: s.value.breadthMult,
+      dominance_multiplier: s.value.dominanceMult,
+      category_share: s.value.categoryShare,
+      category_protocols: s.value.categoryProtocols,
       age_days: s.value.age,
     },
     farm_steps: farmSteps(s.protocol, s.value.age).map(stepText),
@@ -459,6 +511,63 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
+ * The category's weekly action, picked from a table of patterns parallel to ACTION_TABLE: the
+ * first pattern the category matches wins, so the weekly habit fits how its own kind is farmed.
+ * One small repeatable action a week keeps the position counted in fresh snapshots.
+ */
+const WEEKLY_TABLE: Array<{ test: (category: string) => boolean; action: (name: string, capital: number, chain: string) => string }> = [
+  {
+    test: (c) => c.includes('lend') || c.includes('cdp') || c.includes('collateral'),
+    action: (name) => `Each week, top up or trim your supplied collateral on ${name} by a small amount so the position stays active.`,
+  },
+  {
+    test: (c) => c.includes('dex') || c.includes('yield') || c.includes('leveraged farm'),
+    action: (name) => `Each week, claim or reinvest a small share of the fees your liquidity position on ${name} earned.`,
+  },
+  {
+    test: (c) => c.includes('bridge'),
+    action: (name, _capital, chain) => `Each week, bridge a small amount of USDC to ${chain} through ${name} and use it in its app.`,
+  },
+  {
+    test: (c) => c.includes('staking') || c.includes('restak'),
+    action: (name) => `Each week, check your staking rewards on ${name} and restake a small amount of what you earned.`,
+  },
+  {
+    test: (c) => c.includes('perpetual') || c.includes('derivative') || c.includes('perp'),
+    action: (name) => `Each week, open and close one small hedged trade on ${name} to keep the account active.`,
+  },
+  {
+    test: (c) => c.includes('prediction'),
+    action: (name) => `Each week, place one small position on a fresh market on ${name}.`,
+  },
+  {
+    test: (c) => c.includes('curator') || c.includes('allocator'),
+    action: (name) => `Each week, check your vault shares on ${name} and move a small amount into the vault.`,
+  },
+  {
+    test: (c) => c.includes('stable'),
+    action: (name, _capital, chain) => `Each week, mint or deposit a small amount of the stable asset through ${name} on ${chain}.`,
+  },
+  {
+    test: (c) => c.includes('rwa'),
+    action: (name) => `Each week, check the yield your asset on ${name} earned and hold the position for another week.`,
+  },
+  {
+    test: (c) => c.includes('insurance'),
+    action: (name) => `Each week, review your cover on ${name} and renew or extend it before it lapses.`,
+  },
+];
+
+/** The category's weekly action for one protocol, from the table, or the plain fallback. */
+function weeklyFor(p: SnapshotProtocol, capital: number, chain: string): string {
+  const category = (p.category ?? '').toLowerCase();
+  for (const entry of WEEKLY_TABLE) {
+    if (entry.test(category)) return entry.action(p.name, capital, chain);
+  }
+  return `Each week, make one small deposit, swap or vote on ${p.name} so the position shows fresh activity.`;
+}
+
+/**
  * A protocol's farm plan: seven steps, each an action with a cost and a time. Every step is
  * derived from the protocol's own record (category, chains, TVL, age), never a hand-written list.
  */
@@ -468,7 +577,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const hold = holdDaysFor(age);
   return [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
+      text: `Use a fresh wallet that holds only the $${capital} you plan to farm, and keep its seed phrase offline.`,
       cost: 'under $3 of gas for the first transaction',
       time: '5 minutes',
     },
@@ -478,7 +587,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '15 minutes to set up',
     },
     {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
+      text: weeklyFor(p, capital, chain),
       cost: 'about $2 of gas a week',
       time: '10 minutes a week',
     },
@@ -488,7 +597,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: `${hold} days`,
     },
     {
-      text: `Open the protocol's own points or rewards page and write down what it counts before you withdraw.`,
+      text: `Open ${p.name}'s points or rewards page on ${chain} and write down what it counts before you withdraw.`,
       cost: 'no fee to check',
       time: '10 minutes',
     },
@@ -543,6 +652,9 @@ export function radarRow(row: BoardRow): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
+    dominance_multiplier: row.model.dominance_multiplier,
+    category_share: row.model.category_share,
+    category_protocols: row.model.category_protocols,
   };
 }
 

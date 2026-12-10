@@ -1,4 +1,4 @@
-// Token Radar's dashboard, radar-2. It reads window.RADAR (written beside dashboard/ by main.ts)
+// Token Radar's dashboard, radar-3. It reads window.RADAR (written beside dashboard/ by main.ts)
 // and renders the ranked board, a filterable table, a per-protocol detail drawer with the model's
 // own inputs, the live comparables behind its multiple, and the protocol's farm plan. No network:
 // every byte it shows is in data.js. The model sandbox recomputes only what the page shows;
@@ -9,7 +9,7 @@
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, mult: 1, gw: DATA.model.growth_weight };
+  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, mult: 1, gw: DATA.model.growth_weight, dw: DATA.model.dominance_weight };
 
   var usd0 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   // Short money: $511.42M, $1.25B, $843K, $12 — the table's numbers stay readable at a glance.
@@ -37,20 +37,25 @@
 
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  // The sandbox scales the comparable multiple and the growth weight; the board itself never changes.
-  function impliedOf(row, model, mult, gw) {
+  // The sandbox scales the comparable multiple, the growth weight and the dominance weight; the
+  // board itself never changes. Dominance reads the row's share of its category's TVL: a category
+  // leader earns 1 + weight x share, but only when the category holds at least three protocols.
+  function impliedOf(row, model, mult, gw, dw) {
     var change = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     var clamped = Math.min(model.growth_cap, Math.max(model.growth_floor, change));
     var growthMult = 1 + (clamped / 100) * gw;
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var matured = Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days;
     var maturity = model.maturity_floor + matured * model.maturity_range;
-    var raw = row.tvl_usd * row.category_multiple * mult * growthMult * maturity * row.breadth_multiplier;
+    var share = row.category_share === null || row.category_share === undefined ? 0 : row.category_share;
+    var peers = row.category_protocols === null || row.category_protocols === undefined ? 0 : row.category_protocols;
+    var dominance = peers >= model.dominance_min_peers ? 1 + dw * share : 1.0;
+    var raw = row.tvl_usd * row.category_multiple * mult * growthMult * maturity * row.breadth_multiplier * dominance;
     return Math.max(1, Math.round(raw));
   }
   function shownValue(row) {
-    var sandboxOn = state.mult !== 1 || state.gw !== DATA.model.growth_weight;
-    return sandboxOn ? impliedOf(row, DATA.model, state.mult, state.gw) : row.implied_value_usd;
+    var sandboxOn = state.mult !== 1 || state.gw !== DATA.model.growth_weight || state.dw !== DATA.model.dominance_weight;
+    return sandboxOn ? impliedOf(row, DATA.model, state.mult, state.gw, state.dw) : row.implied_value_usd;
   }
 
   // Build a DOM node: h('div', { class: 'x', text: 'y' }, child1, child2). Props named on* become
@@ -124,6 +129,38 @@
     }
     return 'Deposit $' + capital + ' of USDC into ' + p.name + ' on ' + chain + ' and keep the position open.';
   }
+  // The category's weekly action, picked from a table of patterns parallel to ACTION_TABLE: the
+  // first pattern the category matches wins, so the weekly habit fits how its own kind is farmed.
+  // One small repeatable action a week keeps the position counted in fresh snapshots.
+  var WEEKLY_TABLE = [
+    { test: function (c) { return c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0; },
+      action: function (n) { return 'Each week, top up or trim your supplied collateral on ' + n + ' by a small amount so the position stays active.'; } },
+    { test: function (c) { return c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0; },
+      action: function (n) { return 'Each week, claim or reinvest a small share of the fees your liquidity position on ' + n + ' earned.'; } },
+    { test: function (c) { return c.indexOf('bridge') >= 0; },
+      action: function (n, cap, ch) { return 'Each week, bridge a small amount of USDC to ' + ch + ' through ' + n + ' and use it in its app.'; } },
+    { test: function (c) { return c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0; },
+      action: function (n) { return 'Each week, check your staking rewards on ' + n + ' and restake a small amount of what you earned.'; } },
+    { test: function (c) { return c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('perp') >= 0; },
+      action: function (n) { return 'Each week, open and close one small hedged trade on ' + n + ' to keep the account active.'; } },
+    { test: function (c) { return c.indexOf('prediction') >= 0; },
+      action: function (n) { return 'Each week, place one small position on a fresh market on ' + n + '.'; } },
+    { test: function (c) { return c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0; },
+      action: function (n) { return 'Each week, check your vault shares on ' + n + ' and move a small amount into the vault.'; } },
+    { test: function (c) { return c.indexOf('stable') >= 0; },
+      action: function (n, cap, ch) { return 'Each week, mint or deposit a small amount of the stable asset through ' + n + ' on ' + ch + '.'; } },
+    { test: function (c) { return c.indexOf('rwa') >= 0; },
+      action: function (n) { return 'Each week, check the yield your asset on ' + n + ' earned and hold the position for another week.'; } },
+    { test: function (c) { return c.indexOf('insurance') >= 0; },
+      action: function (n) { return 'Each week, review your cover on ' + n + ' and renew or extend it before it lapses.'; } },
+  ];
+  function weeklyFor(p, capital, chain) {
+    var c = (p.category || '').toLowerCase();
+    for (var i = 0; i < WEEKLY_TABLE.length; i++) {
+      if (WEEKLY_TABLE[i].test(c)) return WEEKLY_TABLE[i].action(p.name, capital, chain);
+    }
+    return 'Each week, make one small deposit, swap or vote on ' + p.name + ' so the position shows fresh activity.';
+  }
   function stepText(step) {
     var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
     if (s.length > 600) s = s.slice(0, 596) + '...';
@@ -135,11 +172,11 @@
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
     return [
-      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
+      { text: 'Use a fresh wallet that holds only the $' + capital + ' you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
       { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
-      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
+      { text: weeklyFor(p, capital, chain), cost: 'about $2 of gas a week', time: '10 minutes a week' },
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
-      { text: "Open the protocol's own points or rewards page and write down what it counts before you withdraw.", cost: 'no fee to check', time: '10 minutes' },
+      { text: 'Open ' + p.name + "'s points or rewards page on " + chain + ' and write down what it counts before you withdraw.', cost: 'no fee to check', time: '10 minutes' },
       { text: 'Claim only from the link the protocol itself publishes, and never pay anyone to claim for you.', cost: 'the claim gas only, never a fee to a stranger', time: '10 minutes' },
       { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' },
     ].map(stepText);
@@ -372,10 +409,11 @@
 
   function modelPanel() {
     var m = DATA.model;
-    // The sandbox's two sliders, each with its own range and a live readout.
+    // The sandbox's three sliders, each with its own range and a live readout.
     var SLIDERS = [
       { id: 'mult', label: 'Scale the comparable multiple', min: '0.5', max: '2', step: '0.05', get: function () { return state.mult; }, set: function (v) { state.mult = v; }, out: function () { return 'x' + state.mult.toFixed(2); } },
       { id: 'gw', label: 'Growth weight', min: '0', max: '1', step: '0.05', get: function () { return state.gw; }, set: function (v) { state.gw = v; }, out: function () { return state.gw.toFixed(2); } },
+      { id: 'dw', label: 'Dominance weight', min: '0', max: '1', step: '0.05', get: function () { return state.dw; }, set: function (v) { state.dw = v; }, out: function () { return state.dw.toFixed(2); } },
     ];
     var sliderNodes = SLIDERS.map(function (s) {
       var out = h('output', { id: s.id + '-out', text: s.out() }, []);
@@ -383,12 +421,12 @@
       range.addEventListener('input', function () { s.set(parseFloat(range.value)); out.textContent = s.out(); render(); });
       return h('label', null, [document.createTextNode(s.label), range, out]);
     });
-    var sandboxOn = state.mult !== 1 || state.gw !== m.growth_weight;
+    var sandboxOn = state.mult !== 1 || state.gw !== m.growth_weight || state.dw !== m.dominance_weight;
     var sandboxNote = sandboxOn
       ? 'Sandbox on: the page recomputes the values shown. board.json keeps the canonical ranking.'
       : 'Showing the board as scored.';
-    var formula = 'implied = round( tvl_usd x category multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x breadth )';
-    var method = 'The category multiple is the median FDV/TVL of the live-token protocols in that category, read off this snapshot (at least ' + m.min_peers + ' peers; fewer, and the row uses the market-wide median ' + DATA.market_multiple.toFixed(3) + 'x, clamped to ' + m.multiple_floor + '..' + m.multiple_cap + '). Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. Breadth adds ' + (m.breadth_step * 100).toFixed(0) + '% per extra chain, up to ' + m.breadth_max + ' chains. The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown.';
+    var formula = 'implied = round( tvl_usd x category multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x breadth x dominance )';
+    var method = 'The category multiple is the median FDV/TVL of the live-token protocols in that category, read off this snapshot (at least ' + m.min_peers + ' peers; fewer, and the row uses the market-wide median ' + DATA.market_multiple.toFixed(3) + 'x, clamped to ' + m.multiple_floor + '..' + m.multiple_cap + '). Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. Breadth adds ' + (m.breadth_step * 100).toFixed(0) + '% per extra chain, up to ' + m.breadth_max + ' chains. Dominance is the protocol\'s share of its category\'s total TVL, counted across every protocol in the snapshot: a category with at least ' + m.dominance_min_peers + ' protocols earns 1 + ' + m.dominance_weight + ' x share, so a category leader is worth more than a small player with the same TVL; a smaller category counts 1.0. The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown.';
     return h('section', { class: 'panel model' }, [
       text('h2', 'How implied value is computed'),
       text('p', 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.', 'sub'),
@@ -420,7 +458,7 @@
     var multipleNote = row.multiple_source === 'category'
       ? 'Median FDV/TVL of ' + row.comparable_peers + ' live ' + (row.category || 'Other') + ' protocols in this snapshot.'
       : 'Fewer than ' + DATA.model.min_peers + ' live peers in this category, so the market-wide median is used.';
-    var recomputed = impliedOf(row, DATA.model, 1, DATA.model.growth_weight);
+    var recomputed = impliedOf(row, DATA.model, 1, DATA.model.growth_weight, DATA.model.dominance_weight);
     var matchNote = ' Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.';
     // The detail is three sections: why the rank, the live comparables behind it, the farm plan.
     var whyRows = [
@@ -431,6 +469,8 @@
       ['Growth multiplier', row.growth_multiplier.toFixed(4)],
       ['Maturity multiplier', row.maturity_multiplier.toFixed(4)],
       ['Breadth multiplier', row.breadth_multiplier.toFixed(2)],
+      ['Share of category TVL', (row.category_share * 100).toFixed(2) + '%'],
+      ['Dominance multiplier', row.dominance_multiplier.toFixed(4)],
       ['Implied value', fmtUsd(row.implied_value_usd)],
     ];
     dialog.appendChild(h('div', { class: 'detail-head' }, [
