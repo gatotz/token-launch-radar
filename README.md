@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/gatotz/token-launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/gatotz/token-launch-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Token Radar ranks pre-token DeFi protocols by implied launch value, from a sealed DefiLlama snapshot, and shows how to farm each one.
+Token Radar ranks pre-token DeFi protocols by expected launch value — the value if launched times the fitted launch odds — from a sealed DefiLlama snapshot, and shows how to farm each one.
 
 ## Run it
 

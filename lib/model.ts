@@ -1,29 +1,51 @@
-// Token Radar, model radar-3.
+// Token Radar, model radar-4.
 //
 // One sealed snapshot of the protocol universe goes in; one ranked board comes out. The board
-// covers every slug on the snapshot's watchlist — the floor, never the ceiling — and adds the
-// pre-token protocols below the floor that the radar can rank honestly: the early rows the radar
-// exists to find. A protocol counts as pre-token when its index entry records no token at all
-// (no market cap, no CoinGecko id, no symbol). Protocols whose token already trades are kept
-// apart and shown with the market's own values, never mixed into the ranking.
+// covers every slug on the snapshot's watchlist — the floor, never the ceiling — and adds every
+// other rankable pre-token protocol, above the floor or below it: the watchlist omits twenty
+// rankable protocols of at least $50M, sentora-curator among them, and a radar that stopped at
+// the watchlist would miss the largest pre-token protocol in the snapshot. A protocol counts as
+// pre-token when its index entry records no token at all (no market cap, no CoinGecko id, no
+// symbol). Protocols whose token already trades are kept apart and shown with the market's own
+// values, never mixed into the ranking.
 //
-// A row's implied value is built only from the snapshot's own figures:
+// A row's ranking key is its EXPECTED launch value: the value if it launched, times the fitted
+// probability that a protocol with its profile carries a token at all. Both terms are read off
+// the snapshot's own figures, and both are tested held-out before they are trusted:
 //
-//   multiple   the median FDV/TVL of the live-token protocols in the row's own category, worked
-//              out from this snapshot when the program runs (a category with fewer than three
-//              live peers falls back to the market-wide median), clamped to [0.05, 1.00]
-//   base       tvl_usd x multiple
-//   growth     the seven-day TVL change, clamped to [-60, 120] per cent, weighted one half
-//   maturity   0.6 + min(age_days, 1095) / 1095 x 0.4; a protocol with no listing date counts 365 days
-//   breadth    1 + 0.02 for each chain past the first, up to five extra chains
-//   dominance  1 + 0.5 x (the protocol's share of its category's total TVL), when the category
-//              holds at least three protocols; otherwise 1.0 — a category leader is worth more
-//              than a small player with the same TVL, because the share is read off the snapshot
-//   implied    max(1, round(base x growth x maturity x breadth x dominance))
+//   size curve   the comparable multiple is not one flat number per category. The live peers
+//                show that, inside a category, a bigger TVL earns a lower FDV/TVL: the
+//                within-category slope of log(FDV/TVL) on log(TVL) is -0.36 (SE 0.13, n = 100
+//                live peers, fitted when the program runs), and it beats a flat category
+//                median held-out (log-ratio RMSE 0.95 against 1.04). So a row's multiple is its
+//                category median, moved along that curve from the category's typical live size
+//                to the row's own TVL, the move clamped to [0.25x, 4x] and the multiple to
+//                [0.05, 1.00]. A category with fewer than three live peers falls back to the
+//                market-wide median at the market's typical live size.
+//   value if     tvl_usd x size-adjusted multiple x growth x maturity x breadth x dominance,
+//   launched     the radar-3 terms unchanged: growth is the seven-day TVL change, clamped to
+//                [-60, 120] per cent and weighted one half; maturity is 0.6 + min(age, 1095) /
+//                1095 x 0.4, an unlisted age counting 365 days; breadth is 1 + 0.02 for each
+//                chain past the first, up to five extra chains; dominance is 1 + 0.5 x the
+//                protocol's share of its category's total TVL, when the category holds at
+//                least three protocols, otherwise 1.0.
+//   launch odds  a logistic regression on all 758 protocols, target "carries a token", fitted
+//                when the program runs. Features: log TVL, log age, chain count, the category
+//                multiple, the category's token rate (smoothed, and counted inside each fold
+//                for the held-out test), a missing-age flag, a versioned-name flag, and name
+//                length. Five-fold held-out AUC 0.737, Brier 0.208, against a 0.549 base rate.
+//                The odds are a statistical read-off of the peers' record, not a judgement
+//                about any one protocol: age and the category's token rate carry the signal —
+//                an old protocol in a token-heavy category scores high, a young one in a
+//                category where almost nothing has a token scores low.
+//   expected     max(1, round(value if launched x launch odds)) — the board's implied value,
+//   value        sorted strongest first, ranks 1..n.
 //
-// Nothing here names a protocol. The same arithmetic scores every row, and the comparable multiple
-// is read off the market the snapshot records, never a hand-written table. The dashboard states
-// the constants and lets a reader move three of them in a sandbox; the board itself never moves.
+// Nothing here names a protocol. The same arithmetic scores every row, and every fitted number is
+// worked out from the snapshot when the program runs, never a hand-written table. The dashboard
+// states the constants and the held-out tests, lets a reader move the multiple, the growth and
+// dominance weights and the odds exponent in a sandbox, and shows every one of the 758 protocols
+// accounted for; the board itself never moves.
 
 /** One protocol entry of the sealed snapshot: exactly its ten fields. */
 export interface SnapshotProtocol {
@@ -48,7 +70,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the sandbox may move two of them. */
+/** The model's constants, as the dashboard states them and the sandbox may move some of them. */
 export interface ModelConstants {
   growth_weight: number;
   growth_floor: number;
@@ -64,6 +86,16 @@ export interface ModelConstants {
   breadth_max: number;
   dominance_weight: number;
   dominance_min_peers: number;
+  size_adjust_floor: number;
+  size_adjust_cap: number;
+  odds_lambda: number;
+  odds_iters: number;
+  odds_lr: number;
+  tbill_rate: number;
+  farm_odds: number;
+  farm_score_usd: number;
+  consider_odds: number;
+  consider_score_usd: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -81,10 +113,20 @@ export const MODEL: ModelConstants = {
   breadth_max: 5,
   dominance_weight: 0.5,
   dominance_min_peers: 3,
+  size_adjust_floor: 0.25,
+  size_adjust_cap: 4.0,
+  odds_lambda: 1.0,
+  odds_iters: 2000,
+  odds_lr: 0.5,
+  tbill_rate: 0.04,
+  farm_odds: 0.4,
+  farm_score_usd: 5_000_000,
+  consider_odds: 0.25,
+  consider_score_usd: 2_000_000,
 };
 
 /** The model's version label, named by the dashboard and the rules. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** The cap on early rows below the watchlist floor, taken by TVL. */
 export const EARLY_CAP = 260;
@@ -115,10 +157,20 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  farm_verdict: 'Farm' | 'Consider' | 'Watch';
+  farm_cost_usd: number;
+  farm_gas_usd: number;
+  farm_lockup_usd: number;
+  farm_weeks: number;
+  farm_hours: number;
   model: {
     category_multiple: number;
+    category_multiple_raw: number;
+    size_factor: number;
     comparable_peers: number;
     multiple_source: 'category' | 'market';
+    value_if_launched_usd: number;
+    launch_odds: number;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -144,9 +196,19 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  farm_verdict: 'Farm' | 'Consider' | 'Watch';
+  farm_cost_usd: number;
+  farm_gas_usd: number;
+  farm_lockup_usd: number;
+  farm_weeks: number;
+  farm_hours: number;
   category_multiple: number;
+  category_multiple_raw: number;
+  size_factor: number;
   comparable_peers: number;
   multiple_source: 'category' | 'market';
+  value_if_launched_usd: number;
+  launch_odds: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
@@ -167,6 +229,35 @@ export interface LiveRow {
   fdv_tvl: number | null;
 }
 
+/** The fitted launch-odds model: its weights, its standardisation, and its held-out score. */
+export interface OddsFit {
+  features: string[];
+  weights: number[];
+  intercept: number;
+  means: number[];
+  sds: number[];
+  auc: number;
+  brier: number;
+  base_rate: number;
+}
+
+/** The fitted size curve: its slope, its error, and its held-out test against a flat multiple. */
+export interface SizeCurve {
+  slope: number;
+  slope_se: number;
+  n: number;
+  held_out_rmse_plain: number;
+  held_out_rmse_adjusted: number;
+  market_ref_tvl_usd: number;
+}
+
+/** One protocol's disposition in the snapshot: ranked, live, or excluded with its reason. */
+export interface AccountingEntry {
+  slug: string;
+  disposition: 'ranked' | 'live-token' | 'excluded';
+  reason: string;
+}
+
 /** Everything the dashboard renders: the board, the live set, and the model behind them. */
 export interface RadarData {
   as_of: string;
@@ -179,6 +270,16 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  odds: OddsFit;
+  size_curve: SizeCurve;
+  coverage: {
+    total: number;
+    ranked: number;
+    live_token: number;
+    excluded: number;
+    excluded_by_reason: Record<string, number>;
+  };
+  accounting: AccountingEntry[];
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -204,6 +305,22 @@ function median(values: number[]): number | null {
   const ordered = [...values].sort((a, b) => a - b);
   const mid = Math.floor(ordered.length / 2);
   return ordered.length % 2 === 1 ? ordered[mid]! : (ordered[mid - 1]! + ordered[mid]!) / 2;
+}
+
+/** A small deterministic generator (mulberry32): the held-out folds are the same every run. */
+function rng(seed: number): () => number {
+  return function () {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The logistic curve, guarded against overflow. */
+function sigmoid(z: number): number {
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 }
 
 /**
@@ -270,16 +387,363 @@ export function categoryStats(snapshot: Snapshot): Map<string, CategoryStats> {
   return stats;
 }
 
-/** Every multiplier and the implied value one protocol earns under `model`. */
+/** The live-token protocols' indices: the peers the size curve and the odds model learn from. */
+function liveIndices(snapshot: Snapshot): number[] {
+  const out: number[] = [];
+  snapshot.protocols.forEach((p, i) => {
+    if (p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0) out.push(i);
+  });
+  return out;
+}
+
+/**
+ * The within-category slope of log(FDV/TVL) on log(TVL), from the live peers of categories with
+ * at least three live peers: the category means are taken out first, so the slope is the size
+ * effect inside a category, not the mix of categories. Its standard error comes from the same
+ * demeaned regression.
+ */
+function feSlope(snapshot: Snapshot, rows: number[]): { slope: number; se: number; n: number } {
+  const byCat = new Map<string, number[]>();
+  for (const i of rows) {
+    const key = snapshot.protocols[i]!.category ?? 'Other';
+    const list = byCat.get(key) ?? [];
+    list.push(i);
+    byCat.set(key, list);
+  }
+  const usable = [...byCat.values()].filter((list) => list.length >= 3);
+  let sxy = 0;
+  let sxx = 0;
+  let n = 0;
+  for (const list of usable) {
+    const mx = list.reduce((s, i) => s + Math.log10(snapshot.protocols[i]!.tvl_usd), 0) / list.length;
+    const my =
+      list.reduce((s, i) => s + Math.log10(snapshot.protocols[i]!.mcap_usd! / snapshot.protocols[i]!.tvl_usd), 0) / list.length;
+    for (const i of list) {
+      const dx = Math.log10(snapshot.protocols[i]!.tvl_usd) - mx;
+      const dy = Math.log10(snapshot.protocols[i]!.mcap_usd! / snapshot.protocols[i]!.tvl_usd) - my;
+      sxy += dx * dy;
+      sxx += dx * dx;
+      n++;
+    }
+  }
+  const slope = sxx > 0 ? sxy / sxx : 0;
+  let rss = 0;
+  for (const list of usable) {
+    const mx = list.reduce((s, i) => s + Math.log10(snapshot.protocols[i]!.tvl_usd), 0) / list.length;
+    const my =
+      list.reduce((s, i) => s + Math.log10(snapshot.protocols[i]!.mcap_usd! / snapshot.protocols[i]!.tvl_usd), 0) / list.length;
+    for (const i of list) {
+      const dx = Math.log10(snapshot.protocols[i]!.tvl_usd) - mx;
+      const dy = Math.log10(snapshot.protocols[i]!.mcap_usd! / snapshot.protocols[i]!.tvl_usd) - my;
+      const r = dy - slope * dx;
+      rss += r * r;
+    }
+  }
+  const df = Math.max(1, n - usable.length - 1);
+  const se = sxx > 0 ? Math.sqrt(rss / df / sxx) : 0;
+  return { slope, se, n };
+}
+
+/** The size curve of this snapshot, fitted when the program runs, and its held-out test. */
+export function fitSizeCurve(
+  snapshot: Snapshot,
+  model: ModelConstants,
+  multiples: { byCategory: Map<string, number>; market: number },
+): SizeCurve & { byCategory: Map<string, { multiple: number; ref_tvl: number }> } {
+  const live = liveIndices(snapshot);
+  const { slope, se, n } = feSlope(snapshot, live);
+  const byCategory = new Map<string, { multiple: number; ref_tvl: number }>();
+  for (const [key, multiple] of multiples.byCategory) {
+    const tvls = live.filter((i) => (snapshot.protocols[i]!.category ?? 'Other') === key).map((i) => snapshot.protocols[i]!.tvl_usd);
+    const ref = median(tvls);
+    if (ref !== null) byCategory.set(key, { multiple, ref_tvl: ref });
+  }
+  const marketRef = median(live.map((i) => snapshot.protocols[i]!.tvl_usd)) ?? 1;
+  // Held out, twice over in five folds: does the size curve predict a live peer's log(FDV/TVL)
+  // better than its category's flat median? The folds are a seeded shuffle, the same every run.
+  const rand = rng(777);
+  const order = [...live];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [order[i], order[j]] = [order[j]!, order[i]!];
+  }
+  const folds: number[][] = Array.from({ length: 5 }, () => []);
+  order.forEach((v, i) => folds[i % 5]!.push(v));
+  let sqPlain = 0;
+  let sqAdjusted = 0;
+  let count = 0;
+  for (let k = 0; k < 5; k++) {
+    const test = folds[k]!;
+    const train = folds.flatMap((f, j) => (j === k ? [] : f));
+    const ratiosByCat = new Map<string, number[]>();
+    const allRatios: number[] = [];
+    for (const i of train) {
+      const p = snapshot.protocols[i]!;
+      const r = p.mcap_usd! / p.tvl_usd;
+      allRatios.push(r);
+      const key = p.category ?? 'Other';
+      const list = ratiosByCat.get(key) ?? [];
+      list.push(r);
+      ratiosByCat.set(key, list);
+    }
+    const catMed = new Map<string, number>();
+    for (const [key, list] of ratiosByCat) {
+      if (list.length < model.min_peers) continue;
+      const m = median(list);
+      if (m !== null) catMed.set(key, m);
+    }
+    const mkt = median(allRatios) ?? 0.2;
+    const fe = feSlope(snapshot, train);
+    const refTvl = new Map<string, number>();
+    for (const key of catMed.keys()) {
+      const tvs = train.filter((i) => (snapshot.protocols[i]!.category ?? 'Other') === key).map((i) => snapshot.protocols[i]!.tvl_usd);
+      const ref = median(tvs);
+      if (ref !== null) refTvl.set(key, ref);
+    }
+    const mktRef = median(train.map((i) => snapshot.protocols[i]!.tvl_usd)) ?? 1;
+    for (const i of test) {
+      const p = snapshot.protocols[i]!;
+      const actual = Math.log10(p.mcap_usd! / p.tvl_usd);
+      const key = p.category ?? 'Other';
+      const cm = catMed.get(key);
+      const base = cm !== undefined ? cm : mkt;
+      const ref = cm !== undefined ? (refTvl.get(key) ?? mktRef) : mktRef;
+      const plain = Math.log10(Math.min(model.multiple_cap, Math.max(model.multiple_floor, base)));
+      const factor = Math.min(model.size_adjust_cap, Math.max(model.size_adjust_floor, Math.pow(Math.max(p.tvl_usd, 1) / ref, fe.slope)));
+      const adjusted = Math.log10(Math.min(model.multiple_cap, Math.max(model.multiple_floor, base * factor)));
+      sqPlain += (actual - plain) ** 2;
+      sqAdjusted += (actual - adjusted) ** 2;
+      count++;
+    }
+  }
+  return {
+    slope,
+    slope_se: se,
+    n,
+    held_out_rmse_plain: Math.sqrt(sqPlain / Math.max(1, count)),
+    held_out_rmse_adjusted: Math.sqrt(sqAdjusted / Math.max(1, count)),
+    market_ref_tvl_usd: marketRef,
+    byCategory,
+  };
+}
+
+/** One row's size-adjusted multiple: its category median, moved along the fitted curve. */
+export function sizeAdjustedMultiple(
+  protocol: SnapshotProtocol,
+  model: ModelConstants,
+  curve: { slope: number; byCategory: Map<string, { multiple: number; ref_tvl: number }>; market_ref_tvl_usd: number },
+  marketMultiple: number,
+): { multiple: number; raw: number; factor: number; source: 'category' | 'market' } {
+  const key = protocol.category ?? 'Other';
+  const entry = curve.byCategory.get(key);
+  const raw = entry !== undefined ? entry.multiple : marketMultiple;
+  const ref = entry !== undefined ? entry.ref_tvl : curve.market_ref_tvl_usd;
+  const source = entry !== undefined ? 'category' : 'market';
+  const factor = Math.min(model.size_adjust_cap, Math.max(model.size_adjust_floor, Math.pow(Math.max(protocol.tvl_usd, 1) / ref, curve.slope)));
+  const multiple = Math.min(model.multiple_cap, Math.max(model.multiple_floor, raw * factor));
+  return { multiple, raw, factor, source };
+}
+
+/** The launch-odds model's features, in order. */
+export const ODDS_FEATURES = [
+  'log_tvl',
+  'log_age',
+  'chains',
+  'category_multiple',
+  'category_token_rate',
+  'age_missing',
+  'versioned_name',
+  'name_length',
+] as const;
+
+/** A name that ends in a release marker is a pool of another protocol, not a protocol of its own. */
+const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+
+/** One category's smoothed token rate, from a set of protocol indices: (live + 1) / (n + 5). */
+interface CategoryRates {
+  map: Map<string, number>;
+  fallback: number;
+}
+
+function categoryRateMap(snapshot: Snapshot, rows: number[]): CategoryRates {
+  const counts = new Map<string, { n: number; pos: number }>();
+  let totalPos = 0;
+  for (const i of rows) {
+    const p = snapshot.protocols[i]!;
+    const key = p.category ?? 'Other';
+    const e = counts.get(key) ?? { n: 0, pos: 0 };
+    e.n += 1;
+    if (!isPreToken(p)) {
+      e.pos += 1;
+      totalPos += 1;
+    }
+    counts.set(key, e);
+  }
+  const out = new Map<string, number>();
+  for (const [key, e] of counts) out.set(key, (e.pos + 1) / (e.n + 5));
+  return { map: out, fallback: (totalPos + 1) / (rows.length + 5) };
+}
+
+/** One protocol's odds features, against the category multiples and a rate map. */
+function oddsFeatures(
+  asOf: string,
+  p: SnapshotProtocol,
+  multiples: { byCategory: Map<string, number>; market: number },
+  rateMap: CategoryRates,
+): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  const key = p.category ?? 'Other';
+  return [
+    Math.log10(Math.max(p.tvl_usd, 1)),
+    Math.log1p(age ?? 365),
+    p.chains.length,
+    multiples.byCategory.get(key) ?? multiples.market,
+    rateMap.map.get(key) ?? rateMap.fallback,
+    age === null ? 1 : 0,
+    VERSIONED.test(p.name) ? 1 : 0,
+    p.name.length,
+  ];
+}
+
+/** One logistic fit by gradient descent, standardised on its training rows. */
+function trainOdds(
+  snapshot: Snapshot,
+  rows: number[],
+  multiples: { byCategory: Map<string, number>; market: number },
+  rateMap: CategoryRates,
+  model: ModelConstants,
+): { weights: number[]; intercept: number; means: number[]; sds: number[] } {
+  const X = rows.map((i) => oddsFeatures(snapshot.as_of, snapshot.protocols[i]!, multiples, rateMap));
+  const d = ODDS_FEATURES.length;
+  const means = Array(d).fill(0);
+  const sds = Array(d).fill(0);
+  for (const r of X) for (let j = 0; j < d; j++) means[j] += r[j]! / X.length;
+  for (const r of X) for (let j = 0; j < d; j++) sds[j] += (r[j]! - means[j]!) ** 2 / X.length;
+  for (let j = 0; j < d; j++) sds[j] = Math.sqrt(sds[j]!) || 1;
+  const weights = Array(d).fill(0);
+  let intercept = 0;
+  for (let it = 0; it < model.odds_iters; it++) {
+    const gw = Array(d).fill(0);
+    let gb = 0;
+    for (let ri = 0; ri < X.length; ri++) {
+      const z = X[ri]!.map((v, j) => (v - means[j]!) / sds[j]!);
+      const pr = sigmoid(z.reduce((s, v, j) => s + v * weights[j]!, 0) + intercept);
+      const err = pr - (isPreToken(snapshot.protocols[rows[ri]!]!) ? 0 : 1);
+      for (let j = 0; j < d; j++) gw[j] += (err * z[j]!) / X.length;
+      gb += err / X.length;
+    }
+    for (let j = 0; j < d; j++) weights[j] -= model.odds_lr * (gw[j]! + (model.odds_lambda * weights[j]!) / X.length);
+    intercept -= model.odds_lr * gb;
+  }
+  return { weights, intercept, means, sds };
+}
+
+/** The fitted odds of one protocol under a trained model. */
+function oddsPredict(
+  asOf: string,
+  p: SnapshotProtocol,
+  fit: { weights: number[]; intercept: number; means: number[]; sds: number[] },
+  multiples: { byCategory: Map<string, number>; market: number },
+  rateMap: CategoryRates,
+): number {
+  const f = oddsFeatures(asOf, p, multiples, rateMap);
+  const z = f.map((v, j) => (v - fit.means[j]!) / fit.sds[j]!);
+  return sigmoid(z.reduce((s, v, j) => s + v * fit.weights[j]!, 0) + fit.intercept);
+}
+
+/** The area under the ROC curve of held-out scores against their labels. */
+function auc(scores: number[], labels: number[]): number {
+  const pos: number[] = [];
+  const neg: number[] = [];
+  scores.forEach((s, i) => (labels[i] === 1 ? pos : neg).push(s));
+  if (pos.length === 0 || neg.length === 0) return 0.5;
+  let wins = 0;
+  let ties = 0;
+  for (const p of pos) for (const n of neg) {
+    if (p > n) wins++;
+    else if (p === n) ties++;
+  }
+  return (wins + 0.5 * ties) / (pos.length * neg.length);
+}
+
+/**
+ * The launch-odds model of this snapshot: a logistic regression on all 758 protocols, target
+ * "carries a token", fitted when the program runs, and its five-fold held-out score. The folds
+ * are a seeded shuffle, the same every run, and each fold's category token rate is counted from
+ * its training rows only, so no test row's own label leaks into its rate.
+ */
+export function fitOdds(
+  snapshot: Snapshot,
+  model: ModelConstants,
+  multiples: { byCategory: Map<string, number>; market: number },
+): OddsFit {
+  const all = snapshot.protocols.map((_, i) => i);
+  const baseRate = snapshot.protocols.reduce((s, p) => s + (isPreToken(p) ? 0 : 1), 0) / Math.max(1, snapshot.protocols.length);
+  const rand = rng(20261213);
+  const order = [...all];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [order[i], order[j]] = [order[j]!, order[i]!];
+  }
+  const folds: number[][] = Array.from({ length: 5 }, () => []);
+  order.forEach((v, i) => folds[i % 5]!.push(v));
+  const heldP: number[] = [];
+  const heldY: number[] = [];
+  for (let k = 0; k < 5; k++) {
+    const test = folds[k]!;
+    const train = folds.flatMap((f, j) => (j === k ? [] : f));
+    const rateMap = categoryRateMap(snapshot, train);
+    const fit = trainOdds(snapshot, train, multiples, rateMap, model);
+    for (const i of test) {
+      heldP.push(oddsPredict(snapshot.as_of, snapshot.protocols[i]!, fit, multiples, rateMap));
+      heldY.push(isPreToken(snapshot.protocols[i]!) ? 0 : 1);
+    }
+  }
+  const brier = heldP.reduce((s, p, i) => s + (p - heldY[i]!) ** 2, 0) / Math.max(1, heldP.length);
+  const fullRateMap = categoryRateMap(snapshot, all);
+  const full = trainOdds(snapshot, all, multiples, fullRateMap, model);
+  return {
+    features: [...ODDS_FEATURES],
+    weights: full.weights,
+    intercept: full.intercept,
+    means: full.means,
+    sds: full.sds,
+    auc: auc(heldP, heldY),
+    brier,
+    base_rate: baseRate,
+  };
+}
+
+/** The fitted odds of one protocol under the full-data odds model. */
+export function launchOdds(
+  asOf: string,
+  p: SnapshotProtocol,
+  fit: OddsFit,
+  multiples: { byCategory: Map<string, number>; market: number },
+  rateMap: CategoryRates,
+): number {
+  return oddsPredict(asOf, p, fit, multiples, rateMap);
+}
+
+/** Every multiplier and the expected value one protocol earns under `model`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
   multiples: { byCategory: Map<string, number>; market: number },
-  stats: Map<string, CategoryStats> = new Map(),
+  stats: Map<string, CategoryStats>,
+  fitted: {
+    curve: { slope: number; byCategory: Map<string, { multiple: number; ref_tvl: number }>; market_ref_tvl_usd: number };
+    odds: OddsFit;
+    rateMap: CategoryRates;
+  },
 ): {
   implied: number;
+  valueIfLaunched: number;
+  odds: number;
   multiple: number;
+  rawMultiple: number;
+  sizeFactor: number;
   source: 'category' | 'market';
   growthPct: number;
   growthMult: number;
@@ -291,9 +755,9 @@ export function impliedValue(
   age: number | null;
 } {
   const age = ageDays(asOf, protocol.listed_at);
-  const fromCategory = multiples.byCategory.get(protocol.category ?? 'Other');
-  const multiple = fromCategory ?? multiples.market;
-  const source = fromCategory !== undefined ? 'category' : 'market';
+  const sized = sizeAdjustedMultiple(protocol, model, fitted.curve, multiples.market);
+  const multiple = sized.multiple;
+  const source = sized.source;
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(protocol.change_7d, 0)));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
@@ -307,15 +771,30 @@ export function impliedValue(
   const categoryShare = stat !== undefined && stat.total_tvl > 0 ? protocol.tvl_usd / stat.total_tvl : 0;
   const dominanceMult =
     categoryProtocols >= model.dominance_min_peers ? 1 + model.dominance_weight * categoryShare : 1.0;
-  const implied = Math.max(
+  const valueIfLaunched = Math.max(
     1,
     Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult * breadthMult * dominanceMult),
   );
-  return { implied, multiple, source, growthPct, growthMult, maturityMult, breadthMult, dominanceMult, categoryShare, categoryProtocols, age };
+  const odds = launchOdds(asOf, protocol, fitted.odds, multiples, fitted.rateMap);
+  const implied = Math.max(1, Math.round(valueIfLaunched * odds));
+  return {
+    implied,
+    valueIfLaunched,
+    odds,
+    multiple,
+    rawMultiple: sized.raw,
+    sizeFactor: sized.factor,
+    source,
+    growthPct,
+    growthMult,
+    maturityMult,
+    breadthMult,
+    dominanceMult,
+    categoryShare,
+    categoryProtocols,
+    age,
+  };
 }
-
-/** A name that ends in a release marker is a pool of another protocol, not a protocol of its own. */
-const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
 /** Categories the watchlist's own rule keeps off it: wrapped, staked, bridged, exchange products. */
 const EXCLUDED_CATEGORIES = new Set([
@@ -354,6 +833,20 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return true;
 }
 
+/** Why a pre-token protocol is not rankable, or null when it is — the accounting's reason. */
+export function exclusionReason(p: SnapshotProtocol): string | null {
+  if (!isPreToken(p)) return null;
+  if (EXCLUDED_CATEGORIES.has(p.category ?? '')) return `category ${p.category} is not ranked`;
+  if (VERSIONED.test(p.name)) return 'versioned name is a pool, not a protocol';
+  if (/\b(wrapped|staked|staking)\b/i.test(p.name)) return 'wrapped or staked product';
+  const lower = p.name.toLowerCase();
+  for (const exchange of EXCHANGE_NAMES) {
+    const name = exchange.toLowerCase();
+    if (lower === name || lower.startsWith(`${name} `)) return 'exchange product';
+  }
+  return null;
+}
+
 /** The snapshot's protocols keyed by slug. */
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
@@ -363,6 +856,10 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const multiples = comparableMultiples(snapshot, model);
   const stats = categoryStats(snapshot);
+  const curve = fitSizeCurve(snapshot, model, multiples);
+  const odds = fitOdds(snapshot, model, multiples);
+  const rateMap = categoryRateMap(snapshot, snapshot.protocols.map((_, i) => i));
+  const fitted = { curve, odds, rateMap };
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor. Every slug goes in, even one the snapshot no longer carries (it
@@ -371,10 +868,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: rankable pre-token protocols below the watchlist floor, strongest TVL first,
-  // capped. A chosen protocol stays chosen; the early rows never replace a watchlist row.
+  // The early radar: every other rankable pre-token protocol, strongest TVL first, capped. A
+  // chosen protocol stays chosen; the early rows never replace a watchlist row. The watchlist
+  // is the floor, not the ceiling: twenty rankable protocols sit at or above it and are not on
+  // it, so the floor filter that radar-3 used here would have hidden them.
   const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .filter((p) => !chosen.has(p.slug) && isRankable(p))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, EARLY_CAP);
   for (const p of early) chosen.set(p.slug, p);
@@ -388,41 +887,60 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model, multiples, stats);
+    const v = impliedValue(p, snapshot.as_of, model, multiples, stats, fitted);
     const peers = v.source === 'category' ? (peerCounts.get(p.category ?? 'Other') ?? 0) : 0;
     return { protocol: p, value: v, peers };
   });
   scored.sort((a, b) => b.value.implied - a.value.implied || (a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.protocol.slug,
-    name: s.protocol.name,
-    category: s.protocol.category,
-    chains: s.protocol.chains,
-    tvl_usd: s.protocol.tvl_usd,
-    change_7d: s.protocol.change_7d,
-    mcap_usd: s.protocol.mcap_usd,
-    listed_at: s.protocol.listed_at,
-    gecko_id: s.protocol.gecko_id,
-    symbol: s.protocol.symbol,
-    token_status: 'pre-token',
-    age_days: s.value.age,
-    implied_value_usd: s.value.implied,
-    model: {
-      category_multiple: s.value.multiple,
-      comparable_peers: s.peers,
-      multiple_source: s.value.source,
-      growth_pct: s.value.growthPct,
-      growth_multiplier: s.value.growthMult,
-      maturity_multiplier: s.value.maturityMult,
-      breadth_multiplier: s.value.breadthMult,
-      dominance_multiplier: s.value.dominanceMult,
-      category_share: s.value.categoryShare,
-      category_protocols: s.value.categoryProtocols,
+  return scored.map((s, i) => {
+    const econ = farmEconomics(s.protocol, s.value.age, model);
+    const verdict: 'Farm' | 'Consider' | 'Watch' =
+      s.value.odds >= model.farm_odds && s.value.implied >= model.farm_score_usd
+        ? 'Farm'
+        : s.value.odds >= model.consider_odds && s.value.implied >= model.consider_score_usd
+          ? 'Consider'
+          : 'Watch';
+    return {
+      rank: i + 1,
+      slug: s.protocol.slug,
+      name: s.protocol.name,
+      category: s.protocol.category,
+      chains: s.protocol.chains,
+      tvl_usd: s.protocol.tvl_usd,
+      change_7d: s.protocol.change_7d,
+      mcap_usd: s.protocol.mcap_usd,
+      listed_at: s.protocol.listed_at,
+      gecko_id: s.protocol.gecko_id,
+      symbol: s.protocol.symbol,
+      token_status: 'pre-token',
       age_days: s.value.age,
-    },
-    farm_steps: farmSteps(s.protocol, s.value.age).map(stepText),
-  }));
+      implied_value_usd: s.value.implied,
+      farm_verdict: verdict,
+      farm_cost_usd: econ.cost_usd,
+      farm_gas_usd: econ.gas_usd,
+      farm_lockup_usd: econ.lockup_usd,
+      farm_weeks: econ.weeks,
+      farm_hours: econ.hours,
+      model: {
+        category_multiple: s.value.multiple,
+        category_multiple_raw: s.value.rawMultiple,
+        size_factor: s.value.sizeFactor,
+        comparable_peers: s.peers,
+        multiple_source: s.value.source,
+        value_if_launched_usd: s.value.valueIfLaunched,
+        launch_odds: s.value.odds,
+        growth_pct: s.value.growthPct,
+        growth_multiplier: s.value.growthMult,
+        maturity_multiplier: s.value.maturityMult,
+        breadth_multiplier: s.value.breadthMult,
+        dominance_multiplier: s.value.dominanceMult,
+        category_share: s.value.categoryShare,
+        category_protocols: s.value.categoryProtocols,
+        age_days: s.value.age,
+      },
+      farm_steps: farmSteps(s.protocol, s.value.age).map(stepText),
+    };
+  });
 }
 
 /** One farm step as a single string: the action, then its cost and time, 20..600 characters. */
@@ -568,8 +1086,9 @@ function weeklyFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. Every step is
+ * A protocol's farm plan: eight steps, each an action with a cost and a time. Every step is
  * derived from the protocol's own record (category, chains, TVL, age), never a hand-written list.
+ * The eighth step unwinds the position, so the plan ends the way it began: with an exit.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -611,7 +1130,38 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       cost: 'nothing but the log',
       time: '5 minutes',
     },
+    {
+      text: `Unwind by reversing the deposit on ${chain} once the claim is done or the position has served its purpose, and keep the farm log for the next protocol.`,
+      cost: 'the gas of one exit transaction',
+      time: '10 minutes',
+    },
   ];
+}
+
+/**
+ * What one farm position costs and how long it takes, from the same derivations as the plan:
+ * gas for the wallet, the deposit, each week of activity and the claim, plus the capital's
+ * lockup cost at the T-bill rate over the hold. The upside is the row's expected value; the
+ * cost is what a farmer actually pays, so the two can be read side by side.
+ */
+export function farmEconomics(
+  p: SnapshotProtocol,
+  age: number | null,
+  model: ModelConstants,
+): { cost_usd: number; hours: number; gas_usd: number; lockup_usd: number; weeks: number } {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const gas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks + 3;
+  const lockup = (capital * model.tbill_rate * hold) / 365;
+  const minutes = 5 + 15 + 10 * weeks + 10 + 10 + 5 + 10;
+  return {
+    cost_usd: Math.round((gas + lockup) * 100) / 100,
+    hours: Math.round((minutes / 60) * 10) / 10,
+    gas_usd: gas,
+    lockup_usd: Math.round(lockup * 100) / 100,
+    weeks,
+  };
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
@@ -646,9 +1196,19 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    farm_verdict: row.farm_verdict,
+    farm_cost_usd: row.farm_cost_usd,
+    farm_gas_usd: row.farm_gas_usd,
+    farm_lockup_usd: row.farm_lockup_usd,
+    farm_weeks: row.farm_weeks,
+    farm_hours: row.farm_hours,
     category_multiple: row.model.category_multiple,
+    category_multiple_raw: row.model.category_multiple_raw,
+    size_factor: row.model.size_factor,
     comparable_peers: row.model.comparable_peers,
     multiple_source: row.model.multiple_source,
+    value_if_launched_usd: row.model.value_if_launched_usd,
+    launch_odds: row.model.launch_odds,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
@@ -658,11 +1218,49 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
+/** Every protocol's disposition in the snapshot, for the coverage panel and the dossier. */
+export function accountFor(snapshot: Snapshot, boardSlugs: Set<string>): { coverage: RadarData['coverage']; accounting: AccountingEntry[] } {
+  const accounting: AccountingEntry[] = [];
+  const excludedByReason: Record<string, number> = {};
+  let ranked = 0;
+  let liveToken = 0;
+  let excluded = 0;
+  const ordered = [...snapshot.protocols].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  for (const p of ordered) {
+    if (boardSlugs.has(p.slug)) {
+      accounting.push({ slug: p.slug, disposition: 'ranked', reason: 'on the board' });
+      ranked++;
+    } else if (!isPreToken(p)) {
+      accounting.push({ slug: p.slug, disposition: 'live-token', reason: 'token already trades' });
+      liveToken++;
+    } else {
+      const reason = exclusionReason(p);
+      if (reason !== null) {
+        accounting.push({ slug: p.slug, disposition: 'excluded', reason });
+      } else if (p.tvl_usd >= snapshot.floor_usd) {
+        accounting.push({ slug: p.slug, disposition: 'excluded', reason: 'at or above the floor but not on the watchlist' });
+      } else {
+        accounting.push({ slug: p.slug, disposition: 'excluded', reason: 'below the early cap' });
+      }
+      excluded++;
+      const r = accounting[accounting.length - 1]!.reason;
+      excludedByReason[r] = (excludedByReason[r] ?? 0) + 1;
+    }
+  }
+  return {
+    coverage: { total: snapshot.protocols.length, ranked, live_token: liveToken, excluded, excluded_by_reason: excludedByReason },
+    accounting,
+  };
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const multiples = comparableMultiples(snapshot, model);
+  const curve = fitSizeCurve(snapshot, model, multiples);
+  const odds = fitOdds(snapshot, model, multiples);
+  const { coverage, accounting } = accountFor(snapshot, new Set(board.map((r) => r.slug)));
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -675,6 +1273,17 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    odds,
+    size_curve: {
+      slope: curve.slope,
+      slope_se: curve.slope_se,
+      n: curve.n,
+      held_out_rmse_plain: curve.held_out_rmse_plain,
+      held_out_rmse_adjusted: curve.held_out_rmse_adjusted,
+      market_ref_tvl_usd: curve.market_ref_tvl_usd,
+    },
+    coverage,
+    accounting,
     rows: board.map(radarRow),
     live,
   };

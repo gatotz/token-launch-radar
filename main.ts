@@ -1,9 +1,11 @@
-// Token Radar (radar-3): the entry program, Node 22, standard library only.
+// Token Radar (radar-4): the entry program, Node 22, standard library only.
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
-// pre-token protocol with the radar-3 model in lib/model.ts, writes the ranked board to
-// /output/board.json, writes the dashboard's data beside it, copies this repository's dashboard/
-// and screenshots/ to /output, and writes /output/dossier.json with the vendored make.fun library.
+// pre-token protocol with the radar-4 model in lib/model.ts — expected launch value, value if
+// launched times fitted launch odds, the multiple moved along a fitted size curve — writes the
+// ranked board to /output/board.json, writes the dashboard's data beside it, copies this
+// repository's dashboard/ and screenshots/ to /output, and writes /output/dossier.json with the
+// vendored make.fun library.
 //
 // The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
 // and dashboard/app.js read /output/data.js, which this program writes from the same board. The board
@@ -88,7 +90,11 @@ writeFileSync(
   buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }),
 );
 
+const verdicts = { Farm: 0, Consider: 0, Watch: 0 };
+for (const r of board) verdicts[r.farm_verdict]++;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `token radar: odds AUC ${radar.odds.auc.toFixed(3)} Brier ${radar.odds.brier.toFixed(3)} (base rate ${radar.odds.base_rate.toFixed(3)}); size slope ${radar.size_curve.slope.toFixed(3)} (SE ${radar.size_curve.slope_se.toFixed(3)}, n=${radar.size_curve.n}), held-out RMSE ${radar.size_curve.held_out_rmse_adjusted.toFixed(3)} vs ${radar.size_curve.held_out_rmse_plain.toFixed(3)} plain\n` +
+    `token radar: coverage ${radar.coverage.total} accounted (${radar.coverage.ranked} ranked, ${radar.coverage.live_token} live, ${radar.coverage.excluded} excluded); verdicts Farm ${verdicts.Farm}, Consider ${verdicts.Consider}, Watch ${verdicts.Watch}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dash.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
